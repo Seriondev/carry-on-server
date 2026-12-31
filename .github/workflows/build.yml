@@ -1,4 +1,4 @@
-name: Build VizkoAngkat v1.0
+name: Build VizkoAngkat v1.1
 on:
   push:
   workflow_dispatch:
@@ -18,7 +18,7 @@ jobs:
             <modelVersion>4.0.0</modelVersion>
             <groupId>me.vizko</groupId>
             <artifactId>VizkoAngkat</artifactId>
-            <version>1.0</version>
+            <version>1.1</version>
             <properties>
               <maven.compiler.release>21</maven.compiler.release>
               <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
@@ -38,7 +38,7 @@ jobs:
           EOF_FILE
           cat > src/main/resources/plugin.yml <<'EOF_FILE'
           name: VizkoAngkat
-          version: '1.0'
+          version: '1.1'
           main: me.vizko.angkat.VizkoAngkat
           api-version: '1.21.11'
           EOF_FILE
@@ -119,10 +119,11 @@ jobs:
               public void onClickPlayer(PlayerInteractEntityEvent e) {
                   Player p = e.getPlayer();
                   if (carryingBlock(p)) { e.setCancelled(true); return; }
-                  if (e.getHand() != EquipmentSlot.HAND || !(e.getRightClicked() instanceof Player t)) return;
+                  if (e.getHand() != EquipmentSlot.HAND || !(e.getRightClicked() instanceof LivingEntity t)
+                || !(t instanceof Player || t instanceof Mannequin)) return;
                   if (!p.isSneaking() || busy(p) || p.isInsideVehicle()) return;
                   if (!p.getInventory().getItemInMainHand().getType().isAir()) return;
-                  if (!t.hasMetadata("NPC") && t.getGameMode() != GameMode.SPECTATOR
+                  if (!t.hasMetadata("NPC") && !(t instanceof Player tp && tp.getGameMode() == GameMode.SPECTATOR)
                           && !t.isInsideVehicle() && t.getPassengers().isEmpty() && ready(p)) {
                       if (p.addPassenger(t)) {
                           players.put(p.getUniqueId(), t.getUniqueId());
@@ -136,7 +137,7 @@ jobs:
                   UUID id = players.remove(p.getUniqueId());
                   if (id == null) return;
                   p.removePotionEffect(PotionEffectType.SLOWNESS);
-                  Player t = Bukkit.getPlayer(id);
+                  Entity t = Bukkit.getEntity(id);
                   if (t != null && p.equals(t.getVehicle())) {
                       p.removePassenger(t);
                       t.teleport(p.getLocation());
@@ -298,7 +299,7 @@ jobs:
                   for (Player p : Bukkit.getOnlinePlayers()) {
                       UUID id = players.get(p.getUniqueId());
                       if (id != null) {
-                          Player t = Bukkit.getPlayer(id);
+                          Entity t = Bukkit.getEntity(id);
                           if (t == null || !p.equals(t.getVehicle())) { // kabur pakai shift
                               players.remove(p.getUniqueId());
                               p.removePotionEffect(PotionEffectType.SLOWNESS);
@@ -306,26 +307,34 @@ jobs:
                       }
                       if (!carryingBlock(p) || p.isDead()) continue;
                       ensureDummy(p);
-                      Location loc = p.getLocation();
-                      float yaw = p.getBodyYaw();
-                      double rad = Math.toRadians(yaw);
-                      loc.add(-Math.sin(rad) * 0.65, p.isSneaking() ? 0.75 : 0.95, Math.cos(rad) * 0.65);
-                      loc.setYaw(yaw);
-                      loc.setPitch(0);
+                                float yaw = p.getBodyYaw();
                       ItemDisplay disp = displays.get(p.getUniqueId());
-                      if (disp == null || !disp.isValid() || disp.getWorld() != loc.getWorld()) {
+                      if (disp == null || !disp.isValid() || !p.equals(disp.getVehicle())) {
                           if (disp != null) disp.remove();
                           Material type = Material.valueOf(p.getPersistentDataContainer().get(kType, PersistentDataType.STRING));
+                          Location loc = p.getLocation();
+                          loc.setYaw(yaw);
+                          loc.setPitch(0);
                           disp = loc.getWorld().spawn(loc, ItemDisplay.class, x -> {
                               x.setPersistent(false);
                               x.setItemStack(new ItemStack(type));
-                              x.setTeleportDuration(2);
-                              x.setTransformation(new Transformation(new Vector3f(), new Quaternionf(),
-                                      new Vector3f(0.65f, 0.65f, 0.65f), new Quaternionf()));
+                              x.setTeleportDuration(1);
+                              x.setTransformation(offset(p));
                           });
+                          p.addPassenger(disp);
                           displays.put(p.getUniqueId(), disp);
-                      } else disp.teleport(loc);
+                      }
+                      disp.setRotation(yaw, 0);
+                      Transformation want = offset(p);
+                      if (!disp.getTransformation().equals(want)) disp.setTransformation(want);
                   }
+              }
+
+              // posisi relatif dari titik passenger (atas kepala): turun ke dada, maju ke depan
+              private Transformation offset(Player p) {
+                  float y = p.isSneaking() ? -0.75f : -0.85f;
+                  return new Transformation(new Vector3f(0f, y, 0.65f), new Quaternionf(),
+                          new Vector3f(0.65f, 0.65f, 0.65f), new Quaternionf());
               }
 
               // ---------- Pengaman ----------
@@ -346,7 +355,11 @@ jobs:
               @EventHandler public void onShoot(EntityShootBowEvent e) {
                   if (isDummy(e.getBow())) e.setCancelled(true);
               }
-              @EventHandler public void onTeleport(PlayerTeleportEvent e) { release(e.getPlayer()); }
+              @EventHandler public void onTeleport(PlayerTeleportEvent e) {
+                  release(e.getPlayer());
+                  ItemDisplay disp = displays.remove(e.getPlayer().getUniqueId());
+                  if (disp != null) disp.remove();
+              }
               @EventHandler public void onJoin(PlayerJoinEvent e) { restore(e.getPlayer()); }
 
               @EventHandler public void onQuit(PlayerQuitEvent e) {
@@ -377,5 +390,5 @@ jobs:
         run: mvn -B package
       - uses: actions/upload-artifact@v4
         with:
-          name: VizkoAngkat-1.0
-          path: target/VizkoAngkat-1.0.jar
+          name: VizkoAngkat-1.1
+          path: target/VizkoAngkat-1.1.jar
