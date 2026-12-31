@@ -1,0 +1,381 @@
+name: Build VizkoAngkat v1.0
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Tulis source
+        run: |
+          mkdir -p src/main/java/me/vizko/angkat src/main/resources
+          cat > pom.xml <<'EOF_FILE'
+          <project xmlns="http://maven.apache.org/POM/4.0.0">
+            <modelVersion>4.0.0</modelVersion>
+            <groupId>me.vizko</groupId>
+            <artifactId>VizkoAngkat</artifactId>
+            <version>1.0</version>
+            <properties>
+              <maven.compiler.release>21</maven.compiler.release>
+              <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+            </properties>
+            <repositories>
+              <repository><id>papermc</id><url>https://repo.papermc.io/repository/maven-public/</url></repository>
+            </repositories>
+            <dependencies>
+              <dependency>
+                <groupId>io.papermc.paper</groupId>
+                <artifactId>paper-api</artifactId>
+                <version>1.21.11-R0.1-SNAPSHOT</version>
+                <scope>provided</scope>
+              </dependency>
+            </dependencies>
+          </project>
+          EOF_FILE
+          cat > src/main/resources/plugin.yml <<'EOF_FILE'
+          name: VizkoAngkat
+          version: '1.0'
+          main: me.vizko.angkat.VizkoAngkat
+          api-version: '1.21.11'
+          EOF_FILE
+          cat > src/main/java/me/vizko/angkat/VizkoAngkat.java <<'EOF_FILE'
+          package me.vizko.angkat;
+
+          import java.util.*;
+          import net.kyori.adventure.text.serializer.gson.GsonComponentSerializer;
+          import org.bukkit.*;
+          import org.bukkit.block.*;
+          import org.bukkit.block.data.BlockData;
+          import org.bukkit.block.data.Directional;
+          import org.bukkit.block.data.type.Chest.Type;
+          import org.bukkit.entity.*;
+          import org.bukkit.event.*;
+          import org.bukkit.event.block.*;
+          import org.bukkit.event.entity.*;
+          import org.bukkit.event.inventory.*;
+          import org.bukkit.event.player.*;
+          import org.bukkit.inventory.*;
+          import org.bukkit.inventory.meta.CrossbowMeta;
+          import org.bukkit.persistence.PersistentDataContainer;
+          import org.bukkit.persistence.PersistentDataType;
+          import org.bukkit.plugin.java.JavaPlugin;
+          import org.bukkit.potion.PotionEffect;
+          import org.bukkit.potion.PotionEffectType;
+          import org.bukkit.util.Transformation;
+          import org.joml.Quaternionf;
+          import org.joml.Vector3f;
+
+          public final class VizkoAngkat extends JavaPlugin implements Listener {
+              private final Map<UUID, UUID> players = new HashMap<>();
+              private final Map<UUID, ItemDisplay> displays = new HashMap<>();
+              private final Map<UUID, Integer> cooldown = new HashMap<>();
+              private NamespacedKey kType, kItems, kName, kDummy;
+
+              @Override public void onEnable() {
+                  kType = new NamespacedKey(this, "type");
+                  kItems = new NamespacedKey(this, "items");
+                  kName = new NamespacedKey(this, "name");
+                  kDummy = new NamespacedKey(this, "dummy");
+                  getServer().getPluginManager().registerEvents(this, this);
+                  getServer().getScheduler().runTaskTimer(this, this::tick, 1, 1);
+                  Bukkit.getOnlinePlayers().forEach(this::restore);
+              }
+
+              @Override public void onDisable() {
+                  for (Player p : Bukkit.getOnlinePlayers()) {
+                      release(p);
+                      removeDummy(p);
+                  }
+                  displays.values().forEach(Entity::remove);
+                  displays.clear();
+              }
+
+              private boolean carryingBlock(Player p) {
+                  return p.getPersistentDataContainer().has(kType, PersistentDataType.STRING);
+              }
+
+              private boolean busy(Player p) {
+                  return carryingBlock(p) || players.containsKey(p.getUniqueId());
+              }
+
+              private void slow(Player p) {
+                  p.addPotionEffect(new PotionEffect(PotionEffectType.SLOWNESS,
+                          PotionEffect.INFINITE_DURATION, 0, false, false, true));
+              }
+
+              private boolean ready(Player p) {
+                  int now = Bukkit.getCurrentTick();
+                  if (now - cooldown.getOrDefault(p.getUniqueId(), -100) < 6) return false;
+                  cooldown.put(p.getUniqueId(), now);
+                  return true;
+              }
+
+              // ---------- Angkat player ----------
+              @EventHandler(ignoreCancelled = true)
+              public void onClickPlayer(PlayerInteractEntityEvent e) {
+                  Player p = e.getPlayer();
+                  if (carryingBlock(p)) { e.setCancelled(true); return; }
+                  if (e.getHand() != EquipmentSlot.HAND || !(e.getRightClicked() instanceof Player t)) return;
+                  if (!p.isSneaking() || busy(p) || p.isInsideVehicle()) return;
+                  if (!p.getInventory().getItemInMainHand().getType().isAir()) return;
+                  if (!t.hasMetadata("NPC") && t.getGameMode() != GameMode.SPECTATOR
+                          && !t.isInsideVehicle() && t.getPassengers().isEmpty() && ready(p)) {
+                      if (p.addPassenger(t)) {
+                          players.put(p.getUniqueId(), t.getUniqueId());
+                          slow(p);
+                          e.setCancelled(true);
+                      }
+                  }
+              }
+
+              private void release(Player p) {
+                  UUID id = players.remove(p.getUniqueId());
+                  if (id == null) return;
+                  p.removePotionEffect(PotionEffectType.SLOWNESS);
+                  Player t = Bukkit.getPlayer(id);
+                  if (t != null && p.equals(t.getVehicle())) {
+                      p.removePassenger(t);
+                      t.teleport(p.getLocation());
+                  }
+              }
+
+              // ---------- Klik block ----------
+              @EventHandler(priority = EventPriority.HIGH)
+              public void onInteract(PlayerInteractEvent e) {
+                  Player p = e.getPlayer();
+                  if (e.getAction() == Action.PHYSICAL) return;
+                  boolean right = e.getAction() == Action.RIGHT_CLICK_BLOCK;
+                  Block b = e.getClickedBlock();
+                  boolean denied = right && e.useInteractedBlock() == Event.Result.DENY;
+
+                  if (carryingBlock(p)) {
+                      e.setCancelled(true);
+                      if (right && !denied && p.isSneaking() && e.getHand() == EquipmentSlot.HAND && ready(p))
+                          place(p, b, e.getBlockFace());
+                      return;
+                  }
+                  if (!right || e.getHand() != EquipmentSlot.HAND || !p.isSneaking()) return;
+                  if (players.containsKey(p.getUniqueId())) {
+                      e.setCancelled(true);
+                      if (ready(p)) release(p);
+                      return;
+                  }
+                  if (denied || !p.getInventory().getItemInMainHand().getType().isAir()) return;
+                  Material m = b.getType();
+                  if (m != Material.CHEST && m != Material.TRAPPED_CHEST && m != Material.BARREL) return;
+                  e.setCancelled(true);
+                  if (ready(p) && p.getGameMode() != GameMode.SPECTATOR && !p.isInsideVehicle()) pickup(p, b);
+              }
+
+              private void pickup(Player p, Block b) {
+                  // cek izin (claim/protection)
+                  BlockBreakEvent check = new BlockBreakEvent(b, p);
+                  Bukkit.getPluginManager().callEvent(check);
+                  if (check.isCancelled()) return;
+
+                  Container c = (Container) b.getState(false);
+                  if (c.isLocked()) { p.sendActionBar(net.kyori.adventure.text.Component.text("Terkunci!")); return; }
+                  if (c instanceof org.bukkit.loot.Lootable l && l.hasLootTable()) {
+                      p.sendActionBar(net.kyori.adventure.text.Component.text("Buka dulu chest-nya sekali"));
+                      return;
+                  }
+                  Inventory inv = c instanceof Chest ch ? ch.getBlockInventory() : c.getInventory();
+                  new ArrayList<>(c.getInventory().getViewers()).forEach(HumanEntity::closeInventory);
+
+                  Material type = b.getType();
+                  PersistentDataContainer d = p.getPersistentDataContainer();
+                  d.set(kItems, PersistentDataType.BYTE_ARRAY, ItemStack.serializeItemsAsBytes(inv.getContents()));
+                  if (c.customName() != null)
+                      d.set(kName, PersistentDataType.STRING, GsonComponentSerializer.gson().serialize(c.customName()));
+                  d.set(kType, PersistentDataType.STRING, type.name());
+
+                  // kalau double chest, sisa pasangannya jadi single
+                  if (b.getBlockData() instanceof org.bukkit.block.data.type.Chest data && data.getType() != Type.SINGLE) {
+                      BlockFace f = data.getFacing();
+                      BlockFace side = data.getType() == Type.LEFT ? clockwise(f) : clockwise(f).getOppositeFace();
+                      Block other = b.getRelative(side);
+                      if (other.getBlockData() instanceof org.bukkit.block.data.type.Chest o && other.getType() == type) {
+                          o.setType(Type.SINGLE);
+                          other.setBlockData(o);
+                      }
+                  }
+                  inv.clear();
+                  b.setType(Material.AIR);
+                  restore(p);
+              }
+
+              private BlockFace clockwise(BlockFace f) {
+                  return switch (f) {
+                      case NORTH -> BlockFace.EAST;
+                      case EAST -> BlockFace.SOUTH;
+                      case SOUTH -> BlockFace.WEST;
+                      default -> BlockFace.NORTH;
+                  };
+              }
+
+              private void place(Player p, Block clicked, BlockFace face) {
+                  Block b = clicked.isReplaceable() ? clicked : clicked.getRelative(face);
+                  if (!b.isReplaceable() || !b.getWorld().getWorldBorder().isInside(b.getLocation())) return;
+                  if (!b.getWorld().getNearbyEntities(org.bukkit.util.BoundingBox.of(b),
+                          en -> en instanceof LivingEntity).isEmpty()) return;
+
+                  PersistentDataContainer d = p.getPersistentDataContainer();
+                  Material type = Material.valueOf(d.get(kType, PersistentDataType.STRING));
+                  BlockState old = b.getState();
+                  BlockData data = type.createBlockData();
+                  ((Directional) data).setFacing(p.getFacing().getOppositeFace());
+                  if (data instanceof org.bukkit.block.data.type.Chest ch) ch.setType(Type.SINGLE);
+                  b.setBlockData(data);
+
+                  BlockPlaceEvent check = new BlockPlaceEvent(b, old, clicked, new ItemStack(type), p, true, EquipmentSlot.HAND);
+                  Bukkit.getPluginManager().callEvent(check);
+                  if (check.isCancelled() || !check.canBuild()) { old.update(true, false); return; }
+
+                  Container c = (Container) b.getState(false);
+                  Inventory inv = c instanceof Chest ch ? ch.getBlockInventory() : c.getInventory();
+                  inv.setContents(ItemStack.deserializeItemsFromBytes(d.get(kItems, PersistentDataType.BYTE_ARRAY)));
+                  String name = d.get(kName, PersistentDataType.STRING);
+                  if (name != null) {
+                      c.customName(GsonComponentSerializer.gson().deserialize(name));
+                      c.update();
+                  }
+                  clear(p);
+              }
+
+              private void clear(Player p) {
+                  PersistentDataContainer d = p.getPersistentDataContainer();
+                  d.remove(kType);
+                  d.remove(kItems);
+                  d.remove(kName);
+                  removeDummy(p);
+                  ItemDisplay disp = displays.remove(p.getUniqueId());
+                  if (disp != null) disp.remove();
+                  p.removePotionEffect(PotionEffectType.SLOWNESS);
+              }
+
+              // ---------- Pose tangan ke depan: crossbow terisi yang tidak terlihat ----------
+              private boolean isDummy(ItemStack i) {
+                  return i != null && i.hasItemMeta() && i.getItemMeta().getPersistentDataContainer()
+                          .has(kDummy, PersistentDataType.BYTE);
+              }
+
+              private void ensureDummy(Player p) {
+                  PlayerInventory inv = p.getInventory();
+                  ItemStack hand = inv.getItemInMainHand();
+                  if (isDummy(hand)) return;
+                  removeDummy(p);
+                  ItemStack bow = new ItemStack(Material.CROSSBOW);
+                  CrossbowMeta meta = (CrossbowMeta) bow.getItemMeta();
+                  meta.addChargedProjectile(new ItemStack(Material.ARROW));
+                  meta.setItemModel(NamespacedKey.minecraft("air"));
+                  meta.setHideTooltip(true);
+                  meta.getPersistentDataContainer().set(kDummy, PersistentDataType.BYTE, (byte) 1);
+                  bow.setItemMeta(meta);
+                  ItemStack before = inv.getItemInMainHand();
+                  inv.setItemInMainHand(bow);
+                  if (!before.getType().isAir())
+                      inv.addItem(before).values().forEach(i -> p.getWorld().dropItemNaturally(p.getLocation(), i));
+              }
+
+              private void removeDummy(Player p) {
+                  PlayerInventory inv = p.getInventory();
+                  for (int i = 0; i < inv.getSize(); i++)
+                      if (isDummy(inv.getItem(i))) inv.setItem(i, null);
+              }
+
+              private void restore(Player p) {
+                  if (!carryingBlock(p)) { removeDummy(p); return; }
+                  p.closeInventory();
+                  ensureDummy(p);
+                  slow(p);
+              }
+
+              private void tick() {
+                  for (Player p : Bukkit.getOnlinePlayers()) {
+                      UUID id = players.get(p.getUniqueId());
+                      if (id != null) {
+                          Player t = Bukkit.getPlayer(id);
+                          if (t == null || !p.equals(t.getVehicle())) { // kabur pakai shift
+                              players.remove(p.getUniqueId());
+                              p.removePotionEffect(PotionEffectType.SLOWNESS);
+                          }
+                      }
+                      if (!carryingBlock(p) || p.isDead()) continue;
+                      ensureDummy(p);
+                      Location loc = p.getLocation();
+                      float yaw = p.getBodyYaw();
+                      double rad = Math.toRadians(yaw);
+                      loc.add(-Math.sin(rad) * 0.65, p.isSneaking() ? 0.75 : 0.95, Math.cos(rad) * 0.65);
+                      loc.setYaw(yaw);
+                      loc.setPitch(0);
+                      ItemDisplay disp = displays.get(p.getUniqueId());
+                      if (disp == null || !disp.isValid() || disp.getWorld() != loc.getWorld()) {
+                          if (disp != null) disp.remove();
+                          Material type = Material.valueOf(p.getPersistentDataContainer().get(kType, PersistentDataType.STRING));
+                          disp = loc.getWorld().spawn(loc, ItemDisplay.class, x -> {
+                              x.setPersistent(false);
+                              x.setItemStack(new ItemStack(type));
+                              x.setTeleportDuration(2);
+                              x.setTransformation(new Transformation(new Vector3f(), new Quaternionf(),
+                                      new Vector3f(0.65f, 0.65f, 0.65f), new Quaternionf()));
+                          });
+                          displays.put(p.getUniqueId(), disp);
+                      } else disp.teleport(loc);
+                  }
+              }
+
+              // ---------- Pengaman ----------
+              @EventHandler(ignoreCancelled = true, priority = EventPriority.LOW)
+              public void onBreak(BlockBreakEvent e) { if (busy(e.getPlayer())) e.setCancelled(true); }
+              @EventHandler public void onDrop(PlayerDropItemEvent e) { if (carryingBlock(e.getPlayer())) e.setCancelled(true); }
+              @EventHandler public void onSwap(PlayerSwapHandItemsEvent e) { if (carryingBlock(e.getPlayer())) e.setCancelled(true); }
+              @EventHandler public void onHeld(PlayerItemHeldEvent e) { if (carryingBlock(e.getPlayer())) e.setCancelled(true); }
+              @EventHandler public void onClickInv(InventoryClickEvent e) {
+                  if (e.getWhoClicked() instanceof Player p && carryingBlock(p)) e.setCancelled(true);
+              }
+              @EventHandler public void onDrag(InventoryDragEvent e) {
+                  if (e.getWhoClicked() instanceof Player p && carryingBlock(p)) e.setCancelled(true);
+              }
+              @EventHandler public void onOpen(InventoryOpenEvent e) {
+                  if (e.getPlayer() instanceof Player p && carryingBlock(p)) e.setCancelled(true);
+              }
+              @EventHandler public void onShoot(EntityShootBowEvent e) {
+                  if (isDummy(e.getBow())) e.setCancelled(true);
+              }
+              @EventHandler public void onTeleport(PlayerTeleportEvent e) { release(e.getPlayer()); }
+              @EventHandler public void onJoin(PlayerJoinEvent e) { restore(e.getPlayer()); }
+
+              @EventHandler public void onQuit(PlayerQuitEvent e) {
+                  Player p = e.getPlayer();
+                  release(p);
+                  if (p.getVehicle() instanceof Player carrier) release(carrier);
+                  ItemDisplay disp = displays.remove(p.getUniqueId());
+                  if (disp != null) disp.remove();
+                  cooldown.remove(p.getUniqueId());
+              }
+
+              @EventHandler public void onDeath(PlayerDeathEvent e) {
+                  Player p = e.getEntity();
+                  release(p);
+                  e.getDrops().removeIf(this::isDummy);
+                  e.getItemsToKeep().removeIf(this::isDummy);
+                  if (!carryingBlock(p)) return;
+                  PersistentDataContainer d = p.getPersistentDataContainer();
+                  Location l = p.getLocation();
+                  l.getWorld().dropItemNaturally(l, new ItemStack(Material.valueOf(d.get(kType, PersistentDataType.STRING))));
+                  for (ItemStack i : ItemStack.deserializeItemsFromBytes(d.get(kItems, PersistentDataType.BYTE_ARRAY)))
+                      if (i != null && !i.isEmpty()) l.getWorld().dropItemNaturally(l, i);
+                  clear(p);
+              }
+          }
+          EOF_FILE
+      - name: Build
+        run: mvn -B package
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VizkoAngkat-1.0
+          path: target/VizkoAngkat-1.0.jar
